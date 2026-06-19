@@ -1,0 +1,786 @@
+"""
+Symbolic regression for Sherwood number (Sh) correlation in a rotating packed bed (RPB)
+for CO2 capture under high-gravity (HiGee) conditions.
+
+Research goal:
+    - Build one unified, interpretable Sh correlation that is comparable across:
+        * devices: cross-flow vs counter-current, different size ratios and geometries
+        * solvent systems: NaOH, MEA, DETA, MDEA
+    - We use dimensionless groups so that data collected under different operating
+      conditions become comparable.
+
+Inputs:
+    Re_G   : Gas Reynolds number, Re_G = d_e * u_G / nu_G
+    Re_L   : Liquid Reynolds number, Re_L = d_e * u_L / nu_L
+    Sc_L   : Liquid Schmidt number, Sc_L = nu_L / D_L
+    We_L   : Liquid Weber number, We_L = rho_L * u_L^2 * d_e / sigma_L
+    Gr_G   : Gas Grashof number, Gr_G = omega^2 * r_avg * (r2 - r1)^3 / nu_G^2
+    Mr     : Liquid-to-gas molar ratio, Mr = (Q_L * M) / (Q_G * c_G)
+    gamma  : Geometry factor, gamma = (r2 - r1) / r1
+    E      : Enhancement factor, E = Ha / tanh(Ha)
+    Re_omega: Rotational Reynolds number, Re_omega = omega * r_avg^2 / nu_L
+    Sc_G   : Gas Schmidt number, Sc_G = nu_G / D_CO2,G
+    Da     : Damkohler number, Da = t_r / t_m
+    Ka     : Kapitza number, Ka = mu_L^4 * omega^2 * r_avg / (rho_L * sigma_L^3)
+    HiGee  : High-gravity factor, HiGee = 2 * omega^2 * (r1^2 + r1*r2 + r2^2) / (3 * (r1 + r2) * g)
+    Fr_L   : Liquid Froude number, Fr_L = Q_L^2 / [((omega^2 * r_avg)^2) * (2*pi*r_avg*h)^2 * d_p]
+    AF     : Absorption factor, AF = Q_L / (H * Q_G)
+    Eu     : Euler number, Eu = deltaP / (rho_G * u_Gf^2)
+    pH     : Liquid-phase pH estimated from solvent identity and concentration
+
+Output:
+    Sh     : Sherwood number, Sh = KGa / (D_CO2,G * a_t^2)
+
+Prompt guidance / constraints for the LLM:
+    1) Chemical engineering plausibility
+        - Prefer smooth, monotonic, physically meaningful dependencies (no piecewise rules).
+        - Prefer compact expressions (avoid unnecessary nesting and excessive parameters).
+        - You do not need to use all available inputs in every formula; use only the variables that materially improve fit or interpretability.
+        - Avoid stacking strongly overlapping descriptors unless each one plays a clearly distinct physical role and materially improves the trade-off.
+        - In particular, `HiGee`, `Re_omega`, `Gr_G`, and `Fr_L` all partly describe rotation / inertia / high-gravity effects; do not use several of them together unless the structure clearly separates their roles.
+        - Gr_G represents the high-gravity field in this study and is recommended to be retained in the formula (about 60% preference), unless removing it gives a clearly better trade-off.
+        - You may propose materially different compact structures; do not limit yourself to tiny edits of prior formulas.
+        - **With roughly 70% preference, do NOT use a simple multiplicative power-law correlation; only use a pure power-law when it clearly gives a better fit-complexity trade-off.**
+        - This process is likely too complex to be captured well by a simple multiplicative power-law alone; actively explore other compact structures when useful.
+    2) Fluid mechanics / mass-transfer correlation style
+        - Use the functional forms you deem appropriate for this High-gravity CO2 Capture.
+        - Avoid fragile cancellations (e.g., subtracting nearly equal large terms).
+        - Avoid singularities and obviously unstable algebra.
+        - In addition to pure power laws, consider compact rational corrections, additive corrections, saturating factors such as `(1 + a*x**b)`, or log-domain formulations when they improve the trade-off.
+
+Output format required (VERY IMPORTANT):
+    - Your response MUST be only valid Python code for the BODY of the function `equation(...)`.
+    - Do NOT repeat `def equation(...):`.
+    - Do NOT output markdown fences like ```.
+    - Short inline comments and physically meaningful intermediate variable names are encouraged when they help explain the formula.
+    - If helpful, show a short reasoning path inside the code body, such as `hydrodynamics`, `diffusion`, `chemistry`, or `geometry`.
+    - Keep the body concise: prefer either one `return ...` line, or at most 6 assignment lines plus one `return`.
+    - Every line must be indented with 4 spaces.
+    - The last line MUST be a `return ...` that returns a numpy array of predicted Sh values.
+
+Implementation notes:
+    - Inputs are numpy arrays; use element-wise numpy operations.
+    - All input variables in this dataset are positive dimensionless numbers.
+    - Lower complexity is preferred.
+    - The current complexity proxy is:
+      C(f) = sum_o w_o * n_o(f) + D(f) + N_const(f)
+    - Here, n_o(f) is the count of operator o in the final mathematical expression,
+      D(f) is the semantic expression-tree depth, and N_const(f) is the number of
+      free fitted constants that actually appear in the formula.
+    - Omitting unnecessary variables is encouraged when it improves the Pareto trade-off between fit quality and simplicity.
+    - Return one finite numpy array with the same shape as the inputs.
+
+Short commented style example (optional inspiration, not a template):
+    # Hydrodynamic contribution
+    hydrodynamics = params[0] + params[1] * np.log(Re_G) + params[2] * np.log(Re_L)
+    # Diffusion and chemistry contribution
+    transfer = params[3] * np.log(Sc_L) + params[4] * np.log(E)
+    log_Sh = hydrodynamics + transfer
+    return np.exp(log_Sh)
+"""
+
+import os
+import time
+import numpy as np
+from scipy.optimize import minimize
+from sklearn.metrics import mean_squared_error, r2_score
+from types import SimpleNamespace
+
+# Evaluation settings
+max_nparams = int(os.environ.get("LLMSR_MAX_NPARAMS", "36"))
+optimizer_maxiter = int(os.environ.get("LLMSR_OPTIMIZER_MAXITER", "200"))
+optimizer_method = "BFGS"
+eval_timeout_s = float(os.environ.get("LLMSR_EVAL_TIMEOUT_S", os.environ.get("LLMSR_SINGLE_EVAL_TIMEOUT_S", "0")))
+if eval_timeout_s < 0:
+    raise ValueError("LLMSR_EVAL_TIMEOUT_S must be >= 0.")
+
+params = [1.0] * max_nparams
+last_eval_info = {}
+display_species_order = ["MEA", "MDEA", "DETA", "NaOH"]
+
+
+class OptimizationTimeout(RuntimeError):
+    pass
+
+
+def fallback_initial_params(train_data: dict, loss_fn) -> tuple[str, np.ndarray, float | None]:
+    outputs = np.asarray(train_data["outputs"], dtype=float).reshape(-1)
+    finite_outputs = outputs[np.isfinite(outputs)]
+    positive_outputs = finite_outputs[finite_outputs > 0]
+
+    guess = np.full(max_nparams, 0.1, dtype=float)
+    if positive_outputs.size > 0:
+        guess[0] = float(np.log(np.median(positive_outputs)))
+    elif finite_outputs.size > 0:
+        guess[0] = float(np.mean(finite_outputs))
+
+    try:
+        loss_value = loss_fn(guess)
+        if loss_value is not None:
+            loss_value = float(loss_value)
+            if not np.isfinite(loss_value):
+                loss_value = None
+    except Exception:
+        loss_value = None
+
+    return "single_nonzero", guess, loss_value
+
+
+def compute_species_metrics(outputs: np.ndarray, y_pred: np.ndarray, species: np.ndarray | None) -> dict:
+    if species is None:
+        return {}
+    outputs = np.asarray(outputs, dtype=float).reshape(-1)
+    y_pred = np.asarray(y_pred, dtype=float).reshape(-1)
+    species = np.asarray(species).reshape(-1)
+    if outputs.shape[0] == 0 or species.shape[0] != outputs.shape[0] or y_pred.shape[0] != outputs.shape[0]:
+        return {}
+
+    specie_names = []
+    seen = set()
+    for specie_name in display_species_order:
+        if np.any(species == specie_name):
+            specie_names.append(specie_name)
+            seen.add(specie_name)
+    for specie_name in np.unique(species):
+        if specie_name not in seen:
+            specie_names.append(str(specie_name))
+
+    results = {}
+    for specie_name in specie_names:
+        mask = species == specie_name
+        if not np.any(mask):
+            continue
+        outputs_s = outputs[mask]
+        y_pred_s = y_pred[mask]
+        mse_s = float(mean_squared_error(outputs_s, y_pred_s))
+        rmse_s = float(np.sqrt(mse_s))
+        r2_s = float(r2_score(outputs_s, y_pred_s))
+        results[str(specie_name)] = {
+            "mse": mse_s,
+            "rmse": rmse_s,
+            "r2": r2_s,
+            "n_samples": int(outputs_s.shape[0]),
+        }
+    return results
+
+
+def find_worst_species_r2(species_metrics: dict) -> tuple[str | None, float | None]:
+    if not isinstance(species_metrics, dict) or not species_metrics:
+        return None, None
+    valid_items = []
+    for specie_name, metrics_dict in species_metrics.items():
+        r2_value = metrics_dict.get("r2")
+        if r2_value is None or not np.isfinite(r2_value):
+            continue
+        valid_items.append((str(specie_name), float(r2_value)))
+    if not valid_items:
+        return None, None
+    return min(valid_items, key=lambda item: item[1])
+
+
+def evaluate_split_metrics(split_data: dict | None, p: np.ndarray) -> dict | None:
+    if split_data is None:
+        return None
+
+    inputs = np.asarray(split_data["inputs"], dtype=float)
+    outputs = np.asarray(split_data["outputs"], dtype=float).reshape(-1)
+    species = np.asarray(split_data.get("species")) if split_data.get("species") is not None else None
+    if inputs.size == 0 or outputs.size == 0:
+        return None
+
+    Re_G, Re_L, Sc_L, We_L, Gr_G, Mr, gamma, E = (
+        inputs[:, 0],
+        inputs[:, 1],
+        inputs[:, 2],
+        inputs[:, 3],
+        inputs[:, 4],
+        inputs[:, 5],
+        inputs[:, 6],
+        inputs[:, 7],
+    )
+    y_pred = equation(Re_G, Re_L, Sc_L, We_L, Gr_G, Mr, gamma, E, p)
+    if y_pred is None:
+        return None
+
+    y_pred = np.asarray(y_pred, dtype=float).reshape(-1)
+    if y_pred.shape[0] != outputs.shape[0]:
+        return None
+    if np.any(~np.isfinite(y_pred)):
+        return None
+
+    mse = float(mean_squared_error(outputs, y_pred))
+    rmse = float(np.sqrt(mse))
+    r2 = float(r2_score(outputs, y_pred))
+    species_metrics = compute_species_metrics(outputs, y_pred, species)
+    worst_species_name, worst_species_r2 = find_worst_species_r2(species_metrics)
+    return {
+        "mse": mse,
+        "rmse": rmse,
+        "r2": r2,
+        "species": species_metrics,
+        "worst_species_name": worst_species_name,
+        "worst_species_r2": worst_species_r2,
+        "n_samples": int(outputs.shape[0]),
+    }
+
+
+@evaluate.run
+def evaluate(data: dict) -> float:
+    """Evaluate the equation on data observations (higher is better)."""
+    global last_eval_info
+
+    train_data = data["train"]
+    validation_data = data.get("validation")
+    report_data = data.get("reports", {})
+
+    def loss_fn(p):
+        train_metrics = evaluate_split_metrics(train_data, p)
+        if train_metrics is None:
+            return np.inf
+        return float(train_metrics["mse"])
+
+    def run_optimization(initial_guess: np.ndarray):
+        optimization_start = time.time()
+        best_seen = {
+            "loss": np.inf,
+            "params": np.asarray(initial_guess, dtype=float).copy(),
+        }
+
+        def check_timeout():
+            if eval_timeout_s > 0 and (time.time() - optimization_start) > eval_timeout_s:
+                raise OptimizationTimeout(
+                    f"eval attempt exceeded {eval_timeout_s:.3f}s"
+                )
+
+        def timed_loss_fn(p):
+            check_timeout()
+            loss_value = float(loss_fn(p))
+            if np.isfinite(loss_value) and loss_value < best_seen["loss"]:
+                best_seen["loss"] = float(loss_value)
+                best_seen["params"] = np.asarray(p, dtype=float).copy()
+            return loss_value
+
+        def callback(xk):
+            check_timeout()
+
+        optimization_timed_out = False
+        try:
+            opt_result = minimize(
+                timed_loss_fn,
+                initial_guess,
+                method=optimizer_method,
+                callback=callback,
+                options={"maxiter": optimizer_maxiter},
+            )
+            current_params = np.asarray(opt_result.x, dtype=float)
+        except OptimizationTimeout as exc:
+            optimization_timed_out = True
+            current_params = np.asarray(best_seen["params"], dtype=float)
+            opt_result = SimpleNamespace(
+                x=current_params.copy(),
+                success=False,
+                message=str(exc),
+                nit=np.nan,
+                nfev=np.nan,
+                fun=(None if not np.isfinite(best_seen["loss"]) else float(best_seen["loss"])),
+            )
+
+        current_params = np.asarray(opt_result.x, dtype=float)
+        current_train_metrics = evaluate_split_metrics(train_data, current_params)
+        current_validation_metrics = evaluate_split_metrics(validation_data, current_params)
+        current_report_metrics = {
+            name: evaluate_split_metrics(split_data, current_params)
+            for name, split_data in report_data.items()
+        }
+        optimization_elapsed_s = float(time.time() - optimization_start)
+        return (
+            opt_result,
+            current_params,
+            current_train_metrics,
+            current_validation_metrics,
+            current_report_metrics,
+            optimization_timed_out,
+            optimization_elapsed_s,
+        )
+
+    initial_guess_name = "zeros"
+    initial_guess = np.zeros(max_nparams, dtype=float)
+    try:
+        initial_guess_loss = float(loss_fn(initial_guess))
+    except Exception:
+        initial_guess_loss = None
+
+    (
+        result,
+        best_params,
+        train_metrics,
+        validation_metrics,
+        report_metrics,
+        optimization_timed_out,
+        optimization_elapsed_s,
+    ) = run_optimization(initial_guess)
+
+    optimization_failed = (
+        train_metrics is None
+        or np.isnan(train_metrics["mse"])
+        or np.isinf(train_metrics["mse"])
+    )
+    if optimization_failed:
+        fallback_name, fallback_guess, fallback_loss = fallback_initial_params(train_data, loss_fn)
+        (
+            fallback_result,
+            fallback_params,
+            fallback_train_metrics,
+            fallback_validation_metrics,
+            fallback_report_metrics,
+            fallback_optimization_timed_out,
+            fallback_optimization_elapsed_s,
+        ) = run_optimization(fallback_guess)
+        fallback_valid = (
+            fallback_train_metrics is not None
+            and not np.isnan(fallback_train_metrics["mse"])
+            and not np.isinf(fallback_train_metrics["mse"])
+        )
+        if fallback_valid:
+            initial_guess_name = fallback_name
+            initial_guess = fallback_guess
+            initial_guess_loss = fallback_loss
+            result = fallback_result
+            best_params = fallback_params
+            train_metrics = fallback_train_metrics
+            validation_metrics = fallback_validation_metrics
+            report_metrics = fallback_report_metrics
+            optimization_timed_out = bool(optimization_timed_out or fallback_optimization_timed_out)
+            optimization_elapsed_s = float(optimization_elapsed_s + fallback_optimization_elapsed_s)
+
+    if train_metrics is None or np.isnan(train_metrics["mse"]) or np.isinf(train_metrics["mse"]):
+        last_eval_info = {"candidate_pool_eligible": False, "candidate_pool_reject_reason": "invalid training metrics", "optimizer_method": optimizer_method, "optimizer_maxiter": optimizer_maxiter, "optimizer_initial_guess": initial_guess_name, "optimizer_initial_loss": initial_guess_loss, "optimizer_timed_out": bool(optimization_timed_out), "optimizer_elapsed_s": float(optimization_elapsed_s), "max_nparams": max_nparams, "eval_timeout_s": float(eval_timeout_s)}
+        return None
+
+    selection_base_value = float(train_metrics["mse"])
+    selection_metric_name = "mse"
+    selection_value = selection_base_value
+    if np.isnan(selection_value) or np.isinf(selection_value):
+        return None
+    last_eval_info = {
+        "mse": float(train_metrics["mse"]),
+        "rmse": float(train_metrics["rmse"]),
+        "r2": float(train_metrics["r2"]),
+        "score": None,
+        "params": best_params.tolist(),
+        "optimizer_method": optimizer_method,
+        "optimizer_maxiter": optimizer_maxiter,
+        "optimizer_initial_guess": initial_guess_name,
+        "optimizer_initial_loss": initial_guess_loss,
+        "optimizer_timed_out": bool(optimization_timed_out),
+        "optimizer_elapsed_s": float(optimization_elapsed_s),
+        "max_nparams": max_nparams,
+        "eval_timeout_s": float(eval_timeout_s),
+        "selection_split": "train",
+        "selection_metric_name": selection_metric_name,
+        "selection_base_value": selection_base_value,
+        "selection_objective_value": selection_value,
+        "train_worst_species_name": train_metrics.get("worst_species_name"),
+        "train_worst_species_r2": train_metrics.get("worst_species_r2"),
+        "validation_worst_species_name": validation_metrics.get("worst_species_name") if validation_metrics else None,
+        "validation_worst_species_r2": validation_metrics.get("worst_species_r2") if validation_metrics else None,
+        "metrics": {
+            "train": train_metrics,
+            "validation": validation_metrics,
+            **report_metrics,
+        },
+        "candidate_pool_eligible": train_metrics["r2"] >= 0,
+        "candidate_pool_reject_reason": None if train_metrics["r2"] >= 0 else f"train r2={train_metrics['r2']:.6g} < 0",
+    }
+    if train_metrics["r2"] < 0:
+        return None
+
+    last_eval_info["score"] = -selection_value
+    return -selection_value
+
+
+@equation.evolve
+def equation(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    """Primary evolve function. Founder initialization comes from `@equation.seed` bodies below."""
+    log_Sh = (
+        params[0]
+        + params[1] * np.log(Re_G)
+        + params[2] * np.log(Re_L)
+        + params[3] * np.log(Sc_L)
+        + params[4] * np.log(E)
+        + params[5] * np.log(gamma)
+        + params[6] * np.log(Re_omega)
+        + params[7] * np.log(Sc_G)
+        + params[8] * np.log(Da)
+        + params[9] * np.log(Ka)
+        + params[10] * np.log(Fr_L)
+        + params[11] * np.log(pH)
+        + params[12] * np.log1p(We_L * Gr_G)
+        + params[13] * np.log1p(Mr)
+        + params[14] * np.log1p(HiGee)
+        + params[15] * np.log1p(AF)
+        + params[16] * np.log1p(Eu)
+    )
+    return np.exp(log_Sh)
+
+
+@equation.seed
+def equation_00(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_Sh = (
+        params[0]
+        + params[1] * np.log(Re_G)
+        + params[2] * np.log(Re_L)
+        + params[3] * np.log(Sc_L)
+        + params[4] * np.log(E)
+        + params[5] * np.log(gamma)
+        + params[6] * np.log(Re_omega)
+        + params[7] * np.log(Sc_G)
+        + params[8] * np.log(Da)
+        + params[9] * np.log(AF)
+    )
+    return np.exp(log_Sh)
+
+
+@equation.seed
+def equation_01(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_Sh = (
+        (params[0] + params[1] * np.log(Re_G) + params[2] * np.log(Re_L) + params[3] * np.log(Re_omega))
+        + (params[4] * np.log(Sc_L) + params[5] * np.log(Sc_G) + params[6] * np.log(E) + params[7] * np.log(Da))
+        + (params[8] * np.log(gamma) + params[9] * np.log(AF) + params[10] * np.log(pH))
+        + (
+            params[11] * np.log1p(Re_L / (Re_G + Re_L))
+            + params[12] * np.log1p((We_L * Gr_G) / (1.0 + Mr))
+            + params[13] * np.log1p(HiGee / (1.0 + Eu))
+        )
+    )
+    return np.exp(log_Sh)
+
+
+@equation.seed
+def equation_02(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_core = (
+        params[0]
+        + params[1] * np.log(Re_G)
+        + params[2] * np.log(Re_L)
+        + params[3] * np.log(Sc_L)
+        + params[4] * np.log(gamma)
+        + params[5] * np.log(E)
+        + params[6] * np.log(Re_omega)
+        + params[7] * np.log(Da)
+    )
+    correction = (
+        1.0
+        + params[8] * (We_L / (1.0 + We_L))
+        + params[9] * (Gr_G / (1.0 + Gr_G))
+        + params[10] * (Mr / (1.0 + Mr))
+        + params[11] * (AF / (1.0 + AF))
+        + params[12] * (HiGee / (1.0 + HiGee))
+    )
+    return np.exp(log_core) * correction
+
+
+@equation.seed
+def equation_03(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_core = (
+        params[0]
+        + params[1] * np.log(Re_G)
+        + params[2] * np.log(Re_L)
+        + params[3] * np.log(Sc_L)
+        + params[4] * np.log(gamma)
+        + params[5] * np.log(E)
+        + params[6] * np.log(Re_omega)
+    )
+    numerator = 1.0 + params[7] * np.log1p(We_L) + params[8] * np.log1p(Gr_G) + params[9] * np.log1p(HiGee) + params[10] * np.log1p(AF)
+    denominator = 1.0 + np.abs(params[11]) * np.log1p(Mr) + np.abs(params[12]) * np.log1p(Eu) + np.abs(params[13]) * np.log1p(Ka)
+    return np.exp(log_core) * numerator / denominator
+
+
+@equation.seed
+def equation_04(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    Sh_G = np.exp(params[0] + params[1] * np.log(Re_G) + params[2] * np.log(Sc_G) + params[3] * np.log(Re_omega) + params[4] * np.log(gamma))
+    Sh_L = np.exp(params[5] + params[6] * np.log(Re_L) + params[7] * np.log(Sc_L) + params[8] * np.log(E) + params[9] * np.log(Da))
+    base = (Sh_G * Sh_L) / (Sh_G + Sh_L)
+    return base * np.exp(params[10] * np.log(AF)) / (1.0 + np.abs(params[11]) * np.log1p(Mr) + np.abs(params[12]) * np.log1p(Eu))
+
+
+@equation.seed
+def equation_05(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    first_channel = np.exp(params[0] + params[1] * np.log(Re_G) + params[2] * np.log(Re_L) + params[3] * np.log(Re_omega))
+    second_channel = np.exp(params[4] + params[5] * np.log(Sc_L) + params[6] * np.log(Sc_G) + params[7] * np.log(E) + params[8] * np.log(Da))
+    third_channel = np.exp(params[9] + params[10] * np.log(gamma) + params[11] * np.log(AF) + params[12] * np.log(pH))
+    return first_channel + second_channel + third_channel + params[13] * np.log1p(Mr)
+
+
+@equation.seed
+def equation_06(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_core = (
+        params[0]
+        + params[1] * np.log(Re_G)
+        + params[2] * np.log(Re_L)
+        + params[3] * np.log(Sc_L)
+        + params[4] * np.log(gamma)
+        + params[5] * np.log(E)
+        + params[6] * np.log(Sc_G)
+        + params[7] * np.log(Da)
+    )
+    correction = (
+        1.0
+        + params[8] * np.log1p((We_L * Gr_G) / (1.0 + Mr))
+        + params[9] * np.log1p((AF * Da) / (1.0 + Eu))
+        + params[10] * np.log1p((HiGee * Re_omega) / (1.0 + Ka))
+    )
+    return np.exp(log_core) * correction
+
+
+@equation.seed
+def equation_07(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    Sh_G = np.exp(params[0] + params[1] * np.log(Re_G) + params[2] * np.log(Sc_G) + params[3] * np.log(Re_omega) + params[4] * np.log(gamma))
+    Sh_L = np.exp(params[5] + params[6] * np.log(Re_L) + params[7] * np.log(Sc_L) + params[8] * np.log(E) + params[9] * np.log(Da))
+    interaction = np.exp(
+        params[10] * np.log1p((We_L * Gr_G) / (1.0 + Mr))
+        + params[11] * np.log1p(AF)
+        + params[12] * np.log1p(HiGee)
+    )
+    return ((Sh_G * Sh_L) / (Sh_G + Sh_L)) * interaction / (1.0 + np.abs(params[13]) * np.log1p(Eu) + np.abs(params[14]) * np.log1p(Ka))
+
+
+@equation.seed
+def equation_08(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_core = params[0] + params[1] * np.log(Re_G) + params[2] * np.log(Re_L) + params[3] * np.log(Sc_L) + params[4] * np.log(Re_omega) + params[5] * np.log(Da)
+    numerator = np.exp(params[6] * np.log1p(We_L * Gr_G) + params[7] * np.log1p(E) + params[8] * np.log1p(AF) + params[9] * np.log1p(HiGee))
+    denominator = np.exp(np.abs(params[10]) * np.log1p(Mr) + np.abs(params[11]) * np.log1p(Eu) + np.abs(params[12]) * np.log1p(Ka))
+    return np.exp(log_core) * numerator / denominator
+
+
+@equation.seed
+def equation_09(
+    Re_G: np.ndarray,
+    Re_L: np.ndarray,
+    Sc_L: np.ndarray,
+    We_L: np.ndarray,
+    Gr_G: np.ndarray,
+    Mr: np.ndarray,
+    gamma: np.ndarray,
+    E: np.ndarray,
+    Re_omega: np.ndarray,
+    Sc_G: np.ndarray,
+    Da: np.ndarray,
+    Ka: np.ndarray,
+    HiGee: np.ndarray,
+    Fr_L: np.ndarray,
+    AF: np.ndarray,
+    Eu: np.ndarray,
+    pH: np.ndarray,
+    params: np.ndarray,
+) -> np.ndarray:
+    log_Sh = (
+        params[0]
+        + params[1] * np.log(Re_G)
+        + params[2] * np.log(Re_L)
+        + params[3] * np.log(Sc_L)
+        + params[4] * np.log(We_L)
+        + params[5] * np.log(Gr_G)
+        + params[6] * np.log(Mr)
+        + params[7] * np.log(gamma)
+        + params[8] * np.log(E)
+        + params[9] * np.log(Re_omega)
+        + params[10] * np.log(Sc_G)
+        + params[11] * np.log(Da)
+        + params[12] * np.log(Ka)
+        + params[13] * np.log(Fr_L)
+        + params[14] * np.log(pH)
+        + params[15] * np.log(HiGee)
+        + params[16] * np.log(AF)
+        + params[17] * np.log(Eu)
+    )
+    return np.exp(log_Sh)
